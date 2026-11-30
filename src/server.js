@@ -203,6 +203,19 @@ try {
   fs.mkdirSync(hlsRootDir, { recursive: true });
 } catch {}
 
+const { isCrossSiteRequest } = require('./lib/cross-site');
+// Everything below these prefixes acts on the session, so it must only be
+// reachable from the app's own pages. Plain page loads (/, /login.html) stay
+// open so links to the app from elsewhere keep working.
+const SAME_ORIGIN_ONLY_PREFIXES = ['/api/', '/auth/', '/hls/', '/stream', '/picon/'];
+
+app.use((req, res, next) => {
+  const guarded = SAME_ORIGIN_ONLY_PREFIXES.some(prefix => req.path.startsWith(prefix));
+  if (!guarded || !isCrossSiteRequest(req.headers)) return next();
+  console.warn(`[security] refused cross-site ${req.method} ${req.path}`);
+  res.status(403).json({ error: 'Cross-site request refused' });
+});
+
 app.use(compression({ filter: (req, res) => req.path !== '/api/logs' && compression.filter(req, res) }));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -211,7 +224,7 @@ const sessionMiddleware = (
     secret: SESSION_SECRET,
     resave: false,
     saveUninitialized: false,
-    cookie: { maxAge: 24 * 60 * 60 * 1000 },
+    cookie: { maxAge: 24 * 60 * 60 * 1000, sameSite: 'lax' },
   })
 );
 // Kept as a value so the WebSocket upgrade handler can run it too — upgrade
