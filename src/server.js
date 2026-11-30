@@ -560,6 +560,13 @@ function touchHlsSession(sessionId) {
   } catch {}
 }
 
+const { deinterlaceArgs, isEnabled } = require('./lib/video-filters');
+
+// Read per stream, so a changed setting applies to the next channel switch.
+function videoFilterArgs() {
+  return deinterlaceArgs(isEnabled(cfg('FFMPEG_DEINTERLACE', 'true')));
+}
+
 function isRecordingSRef(sRef) {
   return /:\/.+\.\w+$/.test(sRef);
 }
@@ -600,6 +607,7 @@ function buildHlsArgs(sourceUrl, programNum, outPlaylist, isIptv) {
   // FFMPEG_FORCE_VIDEO_TRANSCODE controls the preset (quality/speed trade-off);
   // ultrafast is the default to keep latency and CPU load low.
   args.push(
+    ...videoFilterArgs(),
     '-c:v', 'libx264',
     '-preset', FFMPEG_FORCE_VIDEO_TRANSCODE ? FFMPEG_TRANSCODE_PRESET : 'ultrafast',
     '-tune', 'zerolatency',
@@ -1336,6 +1344,7 @@ app.get('/stream-recording', requireAuth, async (req, res) => {
     '-ignore_unknown',
     '-map', '0:v:0?', '-map', '0:a:0?',
     '-dn', '-sn',
+    ...videoFilterArgs(),
     '-c:v', 'libx264',
     '-preset', FFMPEG_FORCE_VIDEO_TRANSCODE ? FFMPEG_TRANSCODE_PRESET : 'ultrafast',
     '-tune', 'zerolatency',
@@ -1653,6 +1662,7 @@ app.get('/stream', requireAuth, async (req, res) => {
 
   if (FFMPEG_FORCE_VIDEO_TRANSCODE) {
     ffArgs.push(
+      ...videoFilterArgs(),
       '-c:v', 'libx264',
       '-preset', FFMPEG_TRANSCODE_PRESET,
       '-tune', 'zerolatency',
@@ -1869,6 +1879,7 @@ app.get('/stream-fmp4', requireAuth, async (req, res) => {
 
   ffArgs.push(
     '-dn', '-sn',
+    ...videoFilterArgs(),
     '-c:v', 'libx264',
     '-preset', FFMPEG_FORCE_VIDEO_TRANSCODE ? FFMPEG_TRANSCODE_PRESET : 'ultrafast',
     '-tune', 'zerolatency',
