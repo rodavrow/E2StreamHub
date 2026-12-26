@@ -671,6 +671,43 @@
   setInterval(refreshChannelListEpg, CHANNEL_NOW_REFRESH_MS);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshChannelListEpg(); });
 
+  // ─── Audio track menu ─────────────────────────────────────────────────────
+  // The server sends one audio track and tells which others there are, so
+  // choosing another one restarts the stream.
+  const audioBar    = document.getElementById('audioBar');
+  const audioSelect = document.getElementById('audioSelect');
+  let requestedAudioTrack = null; // null = let the server choose
+  let restartWithAudioTrack = null;
+
+  function resetAudioTracks(restart) {
+    requestedAudioTrack = null;
+    restartWithAudioTrack = restart;
+    audioBar.hidden = true;
+  }
+
+  function showAudioTracks(tracks, selected) {
+    audioSelect.replaceChildren(...tracks.map(track => (
+      new Option(track.label, track.id, false, track.id === selected)
+    )));
+    audioBar.hidden = tracks.length < 2;
+  }
+
+  function showAudioTracksFrom(response) {
+    const header = response.headers.get('X-Audio-Tracks');
+    if (!header) return;
+    const { tracks, selected } = JSON.parse(decodeURIComponent(header));
+    showAudioTracks(tracks, selected);
+  }
+
+  const audioTrackQuery = () => (
+    requestedAudioTrack ? `&audio=${encodeURIComponent(requestedAudioTrack)}` : ''
+  );
+
+  audioSelect.addEventListener('change', () => {
+    requestedAudioTrack = audioSelect.value;
+    if (restartWithAudioTrack) restartWithAudioTrack();
+  });
+
   // ─── Primary: Fragmented MP4 via MSE ─────────────────────────────────────
   // Works on all modern browsers including iOS Safari 13+.
   // No files on disk, no session management — just a piped HTTP stream.
@@ -784,10 +821,12 @@
     (async () => {
       let reason = 'stream ended';
       try {
-        const resp = await fetch(`/stream-fmp4?sRef=${encodeURIComponent(sRef)}`, {
+        const resp = await fetch(`/stream-fmp4?sRef=${encodeURIComponent(sRef)}${audioTrackQuery()}`, {
           signal: abort.signal,
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        if (!isCurrent()) return;
+        showAudioTracksFrom(resp);
 
         const reader = resp.body.getReader();
         while (true) {
@@ -844,12 +883,13 @@
     const startRes = await fetch('/hls/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sRef }),
+      body: JSON.stringify({ sRef, audioTrack: requestedAudioTrack }),
     });
     if (!startRes.ok) throw new Error(`HLS start failed: HTTP ${startRes.status}`);
 
     const startData = await startRes.json();
     hlsSessionId = startData.sessionId;
+    showAudioTracks(startData.audioTracks, startData.audioTrack);
     const playlistUrl = startData.playlist;
 
     // Native HLS only for iOS Safari — it has no MSE support and can't run hls.js.
@@ -921,7 +961,7 @@
       showVideoError('Stream cannot be played on this browser. Try Chrome or Firefox.');
       return;
     }
-    const streamUrl = `${window.location.origin}/stream?sRef=${encodeURIComponent(sRef)}`;
+    const streamUrl = `${window.location.origin}/stream?sRef=${encodeURIComponent(sRef)}${audioTrackQuery()}`;
     player = mpegts.createPlayer({
       type: 'mpegts',
       url: streamUrl,
@@ -959,6 +999,21 @@
     currentSRef = sRef;
     currentChannelName = name;
 
+    resetAudioTracks(() => startChannelPlayback(sRef));
+    await startChannelPlayback(sRef);
+
+    // Load EPG for the selected channel
+    loadEpgPanel(sRef, name);
+    startEpgRefresh(sRef, name);
+
+    // Schedule background EPG preload for the active bouquet
+    const activeBouquet = bouquetSelect.value;
+    if (activeBouquet) scheduleEpgPreload(activeBouquet);
+
+    updatePip();
+  }
+
+  async function startChannelPlayback(sRef) {
     videoOverlay.classList.add('hidden');
     bufferingSpinner.classList.add('visible');
 
@@ -988,16 +1043,6 @@
         tryMpegtsPlayback(sRef);
       }
     }
-
-    // Load EPG for the selected channel
-    loadEpgPanel(sRef, name);
-    startEpgRefresh(sRef, name);
-
-    // Schedule background EPG preload for the active bouquet
-    const activeBouquet = bouquetSelect.value;
-    if (activeBouquet) scheduleEpgPreload(activeBouquet);
-
-    updatePip();
   }
 
   // ─── EPG Side Panel ───────────────────────────────────────────────────────
@@ -1406,7 +1451,31 @@
     document.querySelectorAll('.channel-item').forEach(el => el.classList.remove('active'));
     currentSRef = filePath;
     currentChannelName = name;
+    resetAudioTracks(() => startRecordingPlayback(filePath));
+    await startRecordingPlayback(filePath);
 
+    nowPlaying.style.display = 'flex';
+    npChannel.innerHTML = `<span>${escHtml(svc || name)}</span>`;
+    npTitle.textContent = name;
+    npTime.textContent = len ? `Dauer: ${len}` : '';
+    document.getElementById('npProgress').style.width = '0';
+
+    // Show recording info in EPG panel
+    epgContent.innerHTML = '';
+    const infoHtml = `
+      <div class="epg-event current" style="border-left-color:var(--accent)">
+        <div class="epg-event-time">Aufnahme${svc ? ' · ' + escHtml(svc) : ''}</div>
+        <div class="epg-event-title">${escHtml(name)}</div>
+        ${desc ? `<div class="epg-event-desc" style="-webkit-line-clamp:unset">${escHtml(desc)}</div>` : ''}
+        ${longdesc ? `<div class="epg-event-desc" style="-webkit-line-clamp:unset;margin-top:8px;color:var(--text)">${escHtml(longdesc)}</div>` : ''}
+        <div class="epg-event-duration">${[len, size].filter(Boolean).join(' · ')}</div>
+      </div>
+    `;
+    epgContent.innerHTML = infoHtml;
+    updatePip();
+  }
+
+  async function startRecordingPlayback(filePath) {
     videoOverlay.classList.add('hidden');
     bufferingSpinner.classList.add('visible');
     await stopCurrentPlayback();
@@ -1438,10 +1507,11 @@
       let playStarted = false;
       (async () => {
         try {
-          const resp = await fetch(`/stream-recording?file=${encodeURIComponent(filePath)}`, {
+          const resp = await fetch(`/stream-recording?file=${encodeURIComponent(filePath)}${audioTrackQuery()}`, {
             signal: fmp4Abort.signal,
           });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          showAudioTracksFrom(resp);
           const reader = resp.body.getReader();
           while (true) {
             const { done, value } = await reader.read();
@@ -1468,26 +1538,6 @@
     } else {
       showVideoError('Recordings require MSE support (Chrome/Firefox/Edge).');
     }
-
-    nowPlaying.style.display = 'flex';
-    npChannel.innerHTML = `<span>${escHtml(svc || name)}</span>`;
-    npTitle.textContent = name;
-    npTime.textContent = len ? `Dauer: ${len}` : '';
-    document.getElementById('npProgress').style.width = '0';
-
-    // Show recording info in EPG panel
-    epgContent.innerHTML = '';
-    const infoHtml = `
-      <div class="epg-event current" style="border-left-color:var(--accent)">
-        <div class="epg-event-time">Aufnahme${svc ? ' · ' + escHtml(svc) : ''}</div>
-        <div class="epg-event-title">${escHtml(name)}</div>
-        ${desc ? `<div class="epg-event-desc" style="-webkit-line-clamp:unset">${escHtml(desc)}</div>` : ''}
-        ${longdesc ? `<div class="epg-event-desc" style="-webkit-line-clamp:unset;margin-top:8px;color:var(--text)">${escHtml(longdesc)}</div>` : ''}
-        <div class="epg-event-duration">${[len, size].filter(Boolean).join(' · ')}</div>
-      </div>
-    `;
-    epgContent.innerHTML = infoHtml;
-    updatePip();
   }
 
   function formatRecBytes(bytes) {

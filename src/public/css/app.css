@@ -549,6 +549,31 @@ input { font-family: inherit; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ─── Now Playing Bar ──────────────────────────────────────────────────────── */
+.audio-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  background: var(--bg3);
+  border-top: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.audio-bar[hidden] { display: none; }
+
+.audio-select {
+  min-width: 0;
+  background: var(--bg4);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+.audio-select:focus { border-color: var(--accent); }
+
 .now-playing {
   background: var(--bg3);
   border-top: 1px solid var(--border);
