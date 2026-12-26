@@ -1336,6 +1336,11 @@ app.get('/api/recordings', requireAuth, async (req, res) => {
   }
 });
 
+// Chooses the audio track and reports the available ones (see lib/audio-tracks.js).
+const {
+  parseTrackId, startWithAudioTrack, publicTracks, audioTracksHeader,
+} = require('./lib/audio-tracks');
+
 // Stream a recording via fMP4 — takes the file path, not sRef
 app.get('/stream-recording', requireAuth, async (req, res) => {
   const filePath = req.query.file || '';
@@ -1378,25 +1383,22 @@ app.get('/stream-recording', requireAuth, async (req, res) => {
     'pipe:1',
   ];
 
-  const ff = spawn('ffmpeg', ffArgs);
-  ff.stdout.pipe(res);
-
-  let stderrBuf = '';
-  ff.stderr.on('data', d => {
-    const msg = d.toString().trim();
-    if (msg) { stderrBuf += msg + '\n'; console.error(`ffmpeg(rec): ${msg}`); }
+  let clientGone = false;
+  const started = await startWithAudioTrack({
+    args: ffArgs,
+    channel: filePath,
+    requestedId: parseTrackId(req.query.audio),
+    onLog: line => console.error(`ffmpeg(rec): ${line}`),
+    onSpawn: ff => req.once('close', () => { clientGone = true; ff.kill('SIGTERM'); }),
+    isCancelled: () => clientGone,
   });
+  if (!started) return;
 
-  ff.on('close', code => {
-    if (code && code !== 0 && !res.writableEnded) {
-      console.error(`ffmpeg(rec) exited ${code}`);
-    }
-    if (!res.writableEnded) res.end();
-  });
-
-  req.on('close', () => {
-    ff.kill('SIGTERM');
-  });
+  res.setHeader('X-Audio-Tracks', audioTracksHeader(started));
+  started.ff.stdout.pipe(res);
+  const code = await started.closed;
+  if (code && !clientGone) console.error(`ffmpeg(rec) exited ${code}`);
+  if (!res.writableEnded) res.end();
 });
 
 app.get('/api/current', requireAuth, async (req, res) => {
@@ -1442,6 +1444,11 @@ app.get('/api/setsetting', requireAuth, async (req, res) => {
   }
 });
 
+// Covers a restart on another audio track too. With the stream URL lookup
+// before it (up to 5 s) a start stays under the 30 s after which the displays'
+// Satellite TV app gives up.
+const HLS_START_LIMIT_MS = 20000;
+
 app.post('/hls/start', requireAuth, async (req, res) => {
   try {
     const sRef = String(req.body?.sRef || '');
@@ -1481,18 +1488,16 @@ app.post('/hls/start', requireAuth, async (req, res) => {
     const ffArgs = buildHlsArgs(sourceUrl, programNum, playlistPath, Boolean(iptvUrl));
     console.log(`hls start: ${decodedSRef} program=${programNum} iptv=${!!iptvUrl} session=${sessionId}`);
 
-    const ff = spawn('ffmpeg', ffArgs);
-    ff.stderr.on('data', (data) => {
-      const msg = data.toString().trim();
-      if (msg) console.error(`ffmpeg(hls): ${msg}`);
+    // Whoever gives up on the start never learns the session id and cannot stop
+    // it, so the session must not outlive the request and block the tuner.
+    let clientGone = false;
+    res.on('close', () => {
+      if (!res.writableEnded) { clientGone = true; cleanupHlsSession(sessionId); }
     });
-    ff.on('close', (code, signal) => {
-      if (code && code !== 255) console.error(`ffmpeg(hls) exited: code=${code} signal=${signal} session=${sessionId}`);
-      cleanupHlsSession(sessionId);
-    });
-
+    const deadline = Date.now() + HLS_START_LIMIT_MS;
+    const startLimit = setTimeout(() => cleanupHlsSession(sessionId), HLS_START_LIMIT_MS);
     hlsSessions.set(sessionId, {
-      ffmpeg: ff,
+      ffmpeg: null,
       dir: sessionDir,
       playlistPath,
       createdAt: Date.now(),
@@ -1500,15 +1505,35 @@ app.post('/hls/start', requireAuth, async (req, res) => {
       cleanupTimer: null,
     });
     touchHlsSession(sessionId);
+    if (res.destroyed) { // left while the stream URL was being looked up
+      clearTimeout(startLimit);
+      cleanupHlsSession(sessionId);
+      return;
+    }
+
+    const started = await startWithAudioTrack({
+      args: ffArgs,
+      channel: decodedSRef,
+      requestedId: parseTrackId(req.body?.audioTrack),
+      onLog: line => console.error(`ffmpeg(hls): ${line}`),
+      onSpawn: ff => { hlsSessions.get(sessionId).ffmpeg = ff; },
+      isCancelled: () => !hlsSessions.has(sessionId),
+    });
+    clearTimeout(startLimit);
+    if (clientGone) return;
+    if (!started) {
+      return res.status(503).json({ error: 'Stream did not start in time — channel may be unavailable' });
+    }
+    started.closed.then(code => {
+      if (code && code !== 255) console.error(`ffmpeg(hls) exited: code=${code} session=${sessionId}`);
+      cleanupHlsSession(sessionId);
+    });
 
     // Wait until the playlist AND the first segment exist — ensures Safari/iOS can
     // immediately start buffering instead of getting a 202 "warming up" response.
     const seg0Path = path.join(sessionDir, 'seg_000000.ts');
-    const deadline = Date.now() + 20000;
-    let clientGone = false;
-    req.on('close', () => { clientGone = true; });
 
-    while (Date.now() < deadline && !clientGone) {
+    while (Date.now() < deadline && hlsSessions.has(sessionId)) {
       if (fs.existsSync(playlistPath) && fs.existsSync(seg0Path)) break;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
@@ -1526,6 +1551,8 @@ app.post('/hls/start', requireAuth, async (req, res) => {
     return res.json({
       sessionId,
       playlist: `/hls/${sessionId}/index.m3u8`,
+      audioTrack: started.selectedId,
+      audioTracks: publicTracks(started.tracks),
     });
   } catch (err) {
     return res.status(500).json({ error: err.message });
@@ -1714,27 +1741,21 @@ app.get('/stream', requireAuth, async (req, res) => {
     'pipe:1',
   );
 
-  const ff = spawn('ffmpeg', ffArgs);
-
-  ff.stdout.pipe(res);
-
-  ff.stderr.on('data', (data) => {
-    const msg = data.toString().trim();
-    if (msg) console.error(`ffmpeg: ${msg}`);
+  let clientGone = false;
+  const started = await startWithAudioTrack({
+    args: ffArgs,
+    channel: sRef,
+    requestedId: parseTrackId(req.query.audio),
+    onLog: line => console.error(`ffmpeg: ${line}`),
+    onSpawn: ff => req.once('close', () => { clientGone = true; ff.kill('SIGTERM'); }),
+    isCancelled: () => clientGone,
   });
+  if (!started) return;
 
-  ff.on('error', (err) => {
-    console.error('ffmpeg spawn error:', err.message);
-    if (!res.headersSent) res.status(502).json({ error: 'Stream processing failed' });
-    else if (!res.writableEnded) res.end();
-  });
-
-  ff.on('close', (code) => {
-    if (code && code !== 255) console.log(`ffmpeg exited: code ${code}`);
-    if (!res.writableEnded) res.end();
-  });
-
-  req.on('close', () => ff.kill('SIGTERM'));
+  started.ff.stdout.pipe(res);
+  const code = await started.closed;
+  if (code && code !== 255) console.log(`ffmpeg exited: code ${code}`);
+  if (!res.writableEnded) res.end();
 });
 
 // ─── Fragmented MP4 stream ────────────────────────────────────────────────────
@@ -1918,41 +1939,48 @@ async function streamFmp4(req, res, sRef, slot) {
       if (clientGone || res.writableEnded) break;
     }
 
-    const ff = spawn('ffmpeg', ffArgs);
-    slot.attach(ff); // from here on this viewer's next request can stop it
-
-    ff.stdout.pipe(res, { end: false });
-    ff.stdout.once('data', () => { deliveredVideo = true; });
-
     // ffmpeg does not give up on a receiver that refuses the channel: it
     // reconnects every couple of seconds for as long as the viewer waits. So
     // when no picture has arrived by the time one was due, check the receiver
     // directly and end the attempt if it is not going to deliver.
     let diagnosis = null;
-    const noVideoTimer = setTimeout(async () => {
-      if (!isReceiverSource || deliveredVideo || clientGone) return;
+    let noVideoTimer = null;
+    let currentProcess = null;
+    const checkReceiver = async ff => {
+      const isWaiting = () => ff === currentProcess && !deliveredVideo && !clientGone;
+      if (!isReceiverSource || !isWaiting()) return;
       const problem = playerErrorFor(await probeSource(sourceUrl));
-      if (!problem || deliveredVideo || clientGone) return;
+      if (!problem || !isWaiting()) return;
       diagnosis = problem;
       ff.kill('SIGTERM');
-    }, noVideoDeadlineMs(FFMPEG_ANALYZEDURATION));
+    };
 
-    const logStderr = makeStderrLogger('ffmpeg(fmp4)');
-    ff.stderr.on('data', d => {
-      const msg = d.toString().trim();
-      if (msg) logStderr(msg);
+    const started = await startWithAudioTrack({
+      args: ffArgs,
+      channel: sRef,
+      requestedId: parseTrackId(req.query.audio),
+      onLog: makeStderrLogger('ffmpeg(fmp4)'),
+      onSpawn: ff => {
+        currentProcess = ff;
+        slot.attach(ff); // from here on this viewer's next request can stop it
+        req.once('close', () => ff.kill('SIGTERM'));
+        clearTimeout(noVideoTimer); // a restart gets the full time again
+        noVideoTimer = setTimeout(checkReceiver, noVideoDeadlineMs(FFMPEG_ANALYZEDURATION), ff);
+      },
+      isCancelled: () => clientGone || !slot.holds(currentProcess),
     });
+    if (!started) {
+      clearTimeout(noVideoTimer);
+      slot.detach(currentProcess);
+      break;
+    }
 
-    const exitCode = await new Promise(resolve => {
-      ff.on('error', err => {
-        console.error('ffmpeg(fmp4) spawn error:', err.message);
-        resolve(-1);
-      });
-      ff.on('close', resolve);
-      req.once('close', () => ff.kill('SIGTERM'));
-    });
+    if (!res.headersSent) res.setHeader('X-Audio-Tracks', audioTracksHeader(started));
+    started.ff.stdout.pipe(res, { end: false });
+    started.ff.stdout.once('data', () => { deliveredVideo = true; });
+    const exitCode = await started.closed;
 
-    slot.detach(ff);
+    slot.detach(started.ff);
     clearTimeout(noVideoTimer);
 
     if (diagnosis && !res.headersSent && !clientGone) {

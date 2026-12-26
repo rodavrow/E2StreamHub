@@ -67,6 +67,7 @@
     // ── Player ──
     'Select a channel': 'Kanal auswählen',
     'Programme Info': 'Programminfo',
+    'Audio': 'Audio',
     'No channel selected': 'Kein Kanal ausgewählt',
     'Loading EPG…': 'Lade EPG…',
     'No EPG data available': 'Keine EPG-Daten verfügbar',

@@ -42,6 +42,7 @@ function createStreamSlots({ stopTimeoutMs = 3000, settleMs = 300, wait = defaul
    * @param {string} key Viewer key.
    * @returns {Promise<{ attach: (process: object) => void,
    *                     detach: (process: object) => void,
+   *                     holds: (process: object) => boolean,
    *                     release: () => void }>}
    */
   async function claim(key) {
@@ -72,6 +73,10 @@ function createStreamSlots({ stopTimeoutMs = 3000, settleMs = 300, wait = defaul
       },
       detach(process) {
         if (slot.process === process) slot.process = null;
+      },
+      // False once the viewer's next request has taken over.
+      holds(process) {
+        return slot.process === process;
       },
       release() {
         if (released) return;

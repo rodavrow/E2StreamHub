@@ -208,3 +208,15 @@ test('viewerKey ignores a malformed page id', () => {
   assert.equal(viewerKey('session1', ['x']), 'session1:');
   assert.equal(viewerKey('session1', 'x'.repeat(65)), 'session1:');
 });
+
+test('a request can tell that the viewer\'s next request has taken over', async () => {
+  const slots = makeSlots();
+  const first = await slots.claim('alice');
+  const process = { exitCode: 0, signalCode: null };
+  first.attach(process);
+  assert.equal(first.holds(process), true);
+
+  await slots.claim('alice');
+
+  assert.equal(first.holds(process), false);
+});
